@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Hand Tracking - Fast Dispersion AR</title>
+    <style>
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+        
+        #webcam {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1);
+            z-index: 1;
+        }
+
+        canvas {
+            position: absolute;
+            top: 0; left: 0;
+            z-index: 5;
+            pointer-events: none;
+        }
+
+        #ui {
+            position: absolute;
+            top: 40px; left: 50%;
+            transform: translateX(-50%);
+            color: #fbff00;
+            z-index: 10;
+            font-family: 'Arial', sans-serif;
+            text-align: center;
+            text-shadow: 0 0 15px rgba(0,0,0,0.9);
+            width: 100%;
+            letter-spacing: 3px;
+            font-weight: bold;
+            pointer-events: none;
+        }
+
+        .loader {
+            position: fixed;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: #000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            color: #fbff00;
+            z-index: 100;
+            font-family: sans-serif;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="loading" class="loader">MENGHUBUNGKAN KE KAMERA...</div>
+
+    <div id="ui">
+        <div id="statusText">MENCARI TANGAN...</div>
+    </div>
+
+    <video id="webcam" autoplay playsinline muted></video>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <script>
+        const videoElement = document.getElementById('webcam');
+        const loadingScreen = document.getElementById('loading');
+        const statusText = document.getElementById('statusText');
+        
+        // --- THREE.JS SETUP ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true }); // Antialias off untuk performa HP
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // Batasi pixel ratio agar tidak berat
+        document.body.appendChild(renderer.domElement);
+
+        // --- PARTICLE LOGIC (Optimasi jumlah untuk HP) ---
+        const particleCount = 4000; 
+        const geometry = new THREE.BufferGeometry();
+        const posArray = new Float32Array(particleCount * 3);
+        const velocityArray = new Float32Array(particleCount * 3);
+        const targetArray = new Float32Array(particleCount * 3);
+
+        for (let i = 0; i < particleCount; i++) {
+            const i3 = i * 3;
+            posArray[i3] = (Math.random() - 0.5) * 10;
+            posArray[i3+1] = (Math.random() - 0.5) * 10;
+            posArray[i3+2] = (Math.random() - 0.5) * 5;
+            
+            velocityArray[i3] = (Math.random() - 0.5) * 0.1;
+            velocityArray[i3+1] = (Math.random() - 0.5) * 0.1;
+            velocityArray[i3+2] = (Math.random() - 0.5) * 0.1;
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(posArray, 3));
+        const material = new THREE.PointsMaterial({
+            color: 0xfbff00,
+            size: 0.06,
+            transparent: true,
+            opacity: 0.8,
+            blending: THREE.AdditiveBlending
+        });
+
+        const particles = new THREE.Points(geometry, material);
+        scene.add(particles);
+
+        camera.position.z = 5;
+
+        let handX = 0, handY = 0;
+        let isHandDetected = false;
+        let wasHandDetected = false;
+
+        // --- FORMULA BOLA ---
+        function updateSphereTargets(centerX, centerY) {
+            const radius = 1.2;
+            for (let i = 0; i < particleCount; i++) {
+                const i3 = i * 3;
+                const phi = Math.acos(-1 + (2 * i) / particleCount);
+                const theta = Math.sqrt(particleCount * Math.PI) * phi;
+
+                targetArray[i3] = centerX + radius * Math.cos(theta) * Math.sin(phi);
+                targetArray[i3+1] = centerY + radius * Math.sin(theta) * Math.sin(phi);
+                targetArray[i3+2] = radius * Math.cos(phi);
+            }
+        }
+
+        // --- MEDIAPIPE ---
+        const hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 0, // 0 lebih cepat untuk HP dibanding 1
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults((results) => {
+            if (loadingScreen) loadingScreen.style.display = 'none';
+            
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                isHandDetected = true;
+                const lm = results.multiHandLandmarks[0][9]; // Titik tengah tangan
+                handX = (lm.x - 0.5) * -10; 
+                handY = (lm.y - 0.5) * -7;
+                updateSphereTargets(handX, handY);
+                statusText.innerText = "LOCKED";
+            } else {
+                if (wasHandDetected) explode();
+                isHandDetected = false;
+                statusText.innerText = "SCANNING...";
+            }
+            wasHandDetected = isHandDetected;
+        });
+
+        function explode() {
+            const positions = particles.geometry.attributes.position.array;
+            for (let i = 0; i < particleCount; i++) {
+                const i3 = i * 3;
+                velocityArray[i3] = (positions[i3] - handX) * 0.4 + (Math.random() - 0.5) * 0.5;
+                velocityArray[i3+1] = (positions[i3+1] - handY) * 0.4 + (Math.random() - 0.5) * 0.5;
+                velocityArray[i3+2] = (Math.random() - 0.5) * 1.5;
+            }
+        }
+
+        const cameraPipe = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({ image: videoElement }); },
+            width: 640, height: 480 // Resolusi input lebih kecil agar lancar di HP
+        });
+        cameraPipe.start();
+
+        // --- ANIMATION ---
+        function animate() {
+            requestAnimationFrame(animate);
+            const positions = particles.geometry.attributes.position.array;
+
+            for (let i = 0; i < particleCount; i++) {
+                const i3 = i * 3;
+
+                if (isHandDetected) {
+                    positions[i3] += (targetArray[i3] - positions[i3]) * 0.2;
+                    positions[i3+1] += (targetArray[i3+1] - positions[i3+1]) * 0.2;
+                    positions[i3+2] += (targetArray[i3+2] - positions[i3+2]) * 0.2;
+                    
+                    velocityArray[i3] *= 0.1;
+                    velocityArray[i3+1] *= 0.1;
+                } else {
+                    positions[i3] += velocityArray[i3];
+                    positions[i3+1] += velocityArray[i3+1];
+                    positions[i3+2] += velocityArray[i3+2];
+
+                    velocityArray[i3] *= 0.94;
+                    velocityArray[i3+1] *= 0.94;
+                    velocityArray[i3+2] *= 0.94;
+
+                    positions[i3] += Math.sin(Date.now() * 0.001 + i) * 0.002;
+                }
+            }
+
+            particles.geometry.attributes.position.needsUpdate = true;
+            renderer.render(scene, camera);
+        }
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+    </script>
+</body>
+</html>
